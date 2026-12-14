@@ -305,7 +305,7 @@
 
       real (kind=dbl_kind), public :: &
          ice_atm_flux_eps     = 0.1_dbl_kind, & ! transition width for regularized stability functions
-         ice_atm_flux_damping = 0.016_dbl_kind   ! fixed-point damping for regularized flux iteration
+         ice_atm_flux_damping = 0.16_dbl_kind    ! fixed-point damping for regularized flux iteration
 
 !-----------------------------------------------------------------------
 ! Parameters for the ice thickness distribution
@@ -1244,8 +1244,8 @@
       if (present(ice_atm_flux_damping_in)) ice_atm_flux_damping = ice_atm_flux_damping_in
       ! Resolve automatic settings using the current regularization flag.
       if (use_ice_atm_flux_reg) then
-         if (natmiter == -1) natmiter = 20000000
-         if (atmiter_conv == -1._dbl_kind) atmiter_conv = 3.e-3_dbl_kind
+         if (natmiter == -1) natmiter = 2000
+         if (atmiter_conv == -1._dbl_kind) atmiter_conv = 1.e-2_dbl_kind
       else
          if (natmiter == -1) natmiter = 5
          if (atmiter_conv == -1._dbl_kind) atmiter_conv = c0

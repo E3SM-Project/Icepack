@@ -122,15 +122,22 @@
       ! local variables
 
       logical (kind=log_kind) :: &
-         use_stability_limiter  ! if true, apply stability limiter
+         use_stability_limiter     , & ! if true, apply stability limiter
+         use_full_residual         , & ! if true, use full residual for convergence check
+         use_ice_atm_flux_reg_tmp  , & ! if true, apply ice-atmosphere flux regularization
+         abort_on_nonconvergence   , & ! if true, abort when the iteration limit is reached
+         converged                 , & ! if true, the iteration has converged
+         near_zero                     ! if true, near-zero solution detected
 
       real (kind=dbl_kind), parameter :: &
          ustar_tiny = 1.e-3_dbl_kind, &
          tstar_tiny = 1.e-5_dbl_kind, &
-         qstar_tiny = 1.e-8_dbl_kind
+         qstar_tiny = 1.e-8_dbl_kind, &
+         flux_coeff_tiny = 2.e-3_dbl_kind
 
       integer (kind=int_kind) :: &
-         n           ! isotope index
+         n             , & ! isotope index
+         natmiter_tmp      ! temporary variable for atmospheric iteration count
 
       real (kind=dbl_kind) :: &
          TsfK  , & ! surface temperature in Kelvin (K)
@@ -252,31 +259,141 @@
 
       if (.not. use_ice_atm_flux_reg) then ! the original flux scheme
          use_stability_limiter = .true.
+         use_full_residual = .false.
+         abort_on_nonconvergence = .false.
          call flux_iteration_with_stability(use_stability_limiter, &
+                                            use_full_residual, &
+                                            use_ice_atm_flux_reg, &
+                                            abort_on_nonconvergence, &
+                                            natmiter, &
                                             ustar, tstar, qstar, &
                                             rd, rh, re, &
-                                            hols, psixh, stable)
+                                            hols, psixh, stable, &
+                                            converged, near_zero)
       else  ! the revised flux scheme
-         ! first pass of the iteration without stability limiter
+         ! first pass of the iteration WITHOUT stability limiter and WITHOUT regularization,
+         ! tried with only a small number of iterations. This is sufficient for almost all
+         ! cases to converge to a non-trivial flux.
          !------------------------------------------------------------
          use_stability_limiter = .false.
+         use_ice_atm_flux_reg_tmp = .false.
+         use_full_residual = .true.
+         abort_on_nonconvergence = .false.
+         converged = .false.
+         near_zero = .false.
+         natmiter_tmp = 10
          call flux_iteration_with_stability(use_stability_limiter, &
+                                            use_full_residual, &
+                                            use_ice_atm_flux_reg_tmp, &
+                                            abort_on_nonconvergence, &
+                                            natmiter_tmp, &
                                             ustar, tstar, qstar, &
                                             rd, rh, re, &
-                                            hols, psixh, stable)
+                                            hols, psixh, stable, &
+                                            converged, near_zero)
          if (icepack_warnings_aborted(subname)) return
 
-         ! next, check if computed scaling parameters are near zero. if so, this suggests that the
-         ! system of equations has no solution and the stability limiter is necessary
-         if (abs(ustar) < ustar_tiny .or. abs(tstar) < tstar_tiny .or. abs(qstar) < qstar_tiny) then
-            ! second pass of iteration with stability limiter
-            !------------------------------------------------------------
-            use_stability_limiter = .true.
+         ! Next, check if the computed scaling parameters are not converged. At the default
+         ! tolerance of 1e-2 for the regularized scheme, this typically means oscillations are
+         ! present in the iteration. Thus, take a second pass with just regularization enabled.
+         if (.not. converged) then
+            use_stability_limiter = .false.
+            use_ice_atm_flux_reg_tmp = .true.
+            use_full_residual = .true.
+            abort_on_nonconvergence = .false.
+            converged = .false.
+            near_zero = .false.
             call flux_iteration_with_stability(use_stability_limiter, &
+                                               use_full_residual, &
+                                               use_ice_atm_flux_reg_tmp, &
+                                               abort_on_nonconvergence, &
+                                               natmiter, &
                                                ustar, tstar, qstar, &
                                                rd, rh, re, &
-                                               hols, psixh, stable)
+                                               hols, psixh, stable, &
+                                               converged, near_zero)
             if (icepack_warnings_aborted(subname)) return
+            if (.not. converged .and. .not. near_zero) then
+               write(warnstr,*) 'wind speed: ', vmag
+               call icepack_warnings_add(warnstr)
+               write(warnstr,*) 'temperature difference: ', delt
+               call icepack_warnings_add(warnstr)
+               write(warnstr,*) 'humidity difference: ', delq
+               call icepack_warnings_add(warnstr)
+               write(warnstr,*) 'ustar, tstar, qstar: ', ustar, tstar, qstar
+               call icepack_warnings_add(warnstr)
+               write(warnstr,*) 'convergence tolerance: ', atmiter_conv
+               call icepack_warnings_add(warnstr)
+               write(warnstr,*) 'max iterations: ', natmiter
+               call icepack_warnings_add(warnstr)
+               write(warnstr,*) 'damping factor: ', ice_atm_flux_damping
+               call icepack_warnings_add(warnstr)
+               call icepack_warnings_add('atmo_boundary_layer: second flux pass did not converge')
+               call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+               return
+            endif
+
+            ! Finally, check if the regularized solution is near zero while forcing inputs are
+            ! non-zero. If so, do one final pass because the system of equations likely has no
+            ! non-trivial solution.
+            !
+            ! The convergence and near-zero checks must be done in separate steps because oscillations
+            ! in the iteration can mask near-zero behavior until resolved. Conversely, the stability limiter
+            ! only be applied when absolutely necessary because its use when the solution is not near-zero can
+            ! introduce spurious solutions.
+            if (near_zero) then
+               use_stability_limiter = .true.
+               use_ice_atm_flux_reg_tmp = .true.
+               use_full_residual = .true.
+               abort_on_nonconvergence = .true.
+               converged = .false.
+               near_zero = .false.
+               call flux_iteration_with_stability(use_stability_limiter, &
+                                                use_full_residual, &
+                                                use_ice_atm_flux_reg_tmp, &
+                                                abort_on_nonconvergence, &
+                                                natmiter, &
+                                                ustar, tstar, qstar, &
+                                                rd, rh, re, &
+                                                hols, psixh, stable, &
+                                                converged, near_zero)
+            endif
+         ! If the first pass is near zero, try stability limiter without regularization.
+         else if (near_zero) then
+            use_stability_limiter = .true.
+            use_ice_atm_flux_reg_tmp = .false.
+            use_full_residual = .true.
+            abort_on_nonconvergence = .true.
+            converged = .false.
+            near_zero = .false.
+            call flux_iteration_with_stability(use_stability_limiter, &
+                                             use_full_residual, &
+                                             use_ice_atm_flux_reg_tmp, &
+                                             abort_on_nonconvergence, &
+                                             natmiter, &
+                                             ustar, tstar, qstar, &
+                                             rd, rh, re, &
+                                             hols, psixh, stable, &
+                                             converged, near_zero)
+         endif
+
+         if (icepack_warnings_aborted(subname)) return
+
+         ! Abort if the final pass is near-zero with non-zero forcing.
+         if (near_zero) then
+            write(warnstr,*) 'wind speed: ', vmag
+            call icepack_warnings_add(warnstr)
+            write(warnstr,*) 'temperature difference: ', delt
+            call icepack_warnings_add(warnstr)
+            write(warnstr,*) 'humidity difference: ', delq
+            call icepack_warnings_add(warnstr)
+            write(warnstr,*) 'ustar, tstar, qstar: ', ustar, tstar, qstar
+            call icepack_warnings_add(warnstr)
+            write(warnstr,*) 'rd, rh, re: ', rd, rh, re
+            call icepack_warnings_add(warnstr)
+            call icepack_warnings_add('atmo_boundary_layer: near-zero flux response after final pass')
+            call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+            return
          endif
       endif
 
@@ -376,15 +493,28 @@
 !=======================================================================
 
       subroutine flux_iteration_with_stability(use_stability_limiter, &
-                                               ustar, tstar, qstar, &
-                                               rd, rh, re, &
-                                               hols_out, psixh_out, stable_out)
-
+                                               use_full_residual, &
+                                               use_ice_atm_flux_reg_tmp, &
+                                               abort_on_nonconvergence, &
+                                               natmiter_tmp, ustar, tstar, &
+                                               qstar, rd, rh, re, &
+                                               hols_out, psixh_out, stable_out, &
+                                               converged, near_zero)
       ! Perform fixed point iteration to solve for atmospheric flux scaling parameters.
       ! This subroutine implements the fixed point iteration with optional stability limiter.
 
+      logical (kind=log_kind), intent(inout) :: &
+         converged           , & ! indicates if iteration converged
+         near_zero               ! indicates if any variable is near zero
+
       logical (kind=log_kind), intent(in) :: &
-         use_stability_limiter  ! if true, use stability limiter in compute_stability_parameter
+         use_stability_limiter     , & ! if true, use stability limiter in compute_stability_parameter
+         use_full_residual         , & ! if true, use full residual in iteration
+         use_ice_atm_flux_reg_tmp  , & ! if true, use ice-atmosphere flux regularization
+         abort_on_nonconvergence       ! if true, diagnose and abort at the iteration limit
+
+      integer (kind=int_kind), intent(in) :: &
+         natmiter_tmp           ! number of atmospheric iterations
 
       real (kind=dbl_kind), intent(inout) :: &
          ustar, &               ! turbulent scale for momentum (m/s)
@@ -435,7 +565,7 @@
       ! iterate to converge on Z/L, ustar, tstar and qstar
       !------------------------------------------------------------
 
-      if (use_ice_atm_flux_reg) then
+      if (use_full_residual) then
          ! When regularization is active, damping is used to improve convergence of flux
          ! iteration. This requires keeping track of the previous iterate x_n (i.e. _prev) as
          ! well as the function evaluation f(x_n) (i.e. _next) in order to compute the residuals.
@@ -454,63 +584,75 @@
 
       k = 1
       do
-         if (use_ice_atm_flux_reg) then
-            ! When regularization is active, use the full residual corresponding to the entire system
-            ! of three equations.
+         if (use_full_residual) then
+            ! Use the full residual corresponding to the entire system of three equations.
             if (.not. (sqrt(((ustar_next - ustar_prev)/(abs(ustar_prev) + ustar_tiny))**2 + &
                            ((tstar_next - tstar_prev)/(abs(tstar_prev) + tstar_tiny))**2 + &
-                           ((qstar_next - qstar_prev)/(abs(qstar_prev) + qstar_tiny))**2) > atmiter_conv)) exit
-            if (k > natmiter) then
-               write(warnstr,*) 'wind speed: ', vmag
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'air temp: ', potT
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'surface temp: ', TsfK
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'level height: ', zlvl
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'air humidity: ', Qa
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'surface humidity: ', ssq
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'ustar: ', ustar
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'tstar: ', tstar
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'qstar: ', qstar
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'ustar residual: ', &
-                  (ustar_next - ustar_prev)/(abs(ustar_prev) + ustar_tiny)
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'tstar residual: ', &
-                  (tstar_next - tstar_prev)/(abs(tstar_prev) + tstar_tiny)
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'qstar residual: ', &
-                  (qstar_next - qstar_prev)/(abs(qstar_prev) + qstar_tiny)
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'convergence tolerance: ', atmiter_conv
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'max iterations: ', natmiter
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'regularization enabled: ', use_ice_atm_flux_reg
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'regularization width: ', ice_atm_flux_eps
-               call icepack_warnings_add(warnstr)
-               write(warnstr,*) 'damping factor: ', ice_atm_flux_damping
-               call icepack_warnings_add(warnstr)
-               call icepack_warnings_add('atmo_boundary_layer: flux iteration did not converge')
-               call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+                           ((qstar_next - qstar_prev)/(abs(qstar_prev) + qstar_tiny))**2) > atmiter_conv)) then
+               converged = .true.
                exit
+            endif
+
+            ! Diagnose convergence failures only when requested by the caller.
+            if (k > natmiter_tmp) then
+               if (abort_on_nonconvergence) then
+                  write(warnstr,*) 'wind speed: ', vmag
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'air temp: ', potT
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'surface temp: ', TsfK
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'level height: ', zlvl
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'air humidity: ', Qa
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'surface humidity: ', ssq
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'ustar: ', ustar
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'tstar: ', tstar
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'qstar: ', qstar
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'ustar residual: ', &
+                     (ustar_next - ustar_prev)/(abs(ustar_prev) + ustar_tiny)
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'tstar residual: ', &
+                     (tstar_next - tstar_prev)/(abs(tstar_prev) + tstar_tiny)
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'qstar residual: ', &
+                     (qstar_next - qstar_prev)/(abs(qstar_prev) + qstar_tiny)
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'convergence tolerance: ', atmiter_conv
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'max iterations: ', natmiter_tmp
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'regularization enabled: ', use_ice_atm_flux_reg_tmp
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'regularization width: ', ice_atm_flux_eps
+                  call icepack_warnings_add(warnstr)
+                  write(warnstr,*) 'damping factor: ', ice_atm_flux_damping
+                  call icepack_warnings_add(warnstr)
+                  call icepack_warnings_add('atmo_boundary_layer: flux iteration did not converge')
+                  call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+                  exit
+               else
+                  ! The short probe exits silently when it reaches its iteration limit.
+                  exit
+               endif
             endif
          else
             ! When regularization is not active, only the residual for ustar is considered as
             ! has been done in E3SMv3 and prior.
-            if (.not. (abs(ustar - ustar_prev)/ustar > atmiter_conv)) exit
+            if (.not. (abs(ustar - ustar_prev)/ustar > atmiter_conv)) then
+               converged = .true.
+               exit
+            endif
             if (k > natmiter) exit
          endif
          k = k + 1
          ustar_prev = ustar
-         if (use_ice_atm_flux_reg) then
+         if (use_full_residual) then
             ! Convergence check when regularization is active requires previous iterates of all
             ! unknowns to be stored.
             tstar_prev = tstar
@@ -531,9 +673,9 @@
             hols = holm
          endif
 
-         call compute_stability_function('momentum', holm, stable, psimh, use_ice_atm_flux_reg, &
+         call compute_stability_function('momentum', holm, stable, psimh, use_ice_atm_flux_reg_tmp, &
                                          ice_atm_flux_eps)
-         call compute_stability_function('scalar'  , hols, stable, psixh, use_ice_atm_flux_reg, &
+         call compute_stability_function('scalar'  , hols, stable, psixh, use_ice_atm_flux_reg_tmp, &
                                          ice_atm_flux_eps)
 
          ! shift all coeffs to measurement height and stability
@@ -542,7 +684,7 @@
          re = ren / (c1+ren/vonkar*(alzs-psixh))
 
          ! update ustar, tstar, qstar using updated, shifted coeffs
-         if (use_ice_atm_flux_reg) then
+         if (use_ice_atm_flux_reg_tmp) then
             ! When regularization is active, damping is needed to ensure convergence. This damping
             ! takes the form x_{n+1} = alpha * f(x_n) + (1 - alpha) * x_n, where alpha is the
             ! damping factor.
@@ -550,18 +692,47 @@
             tstar = ice_atm_flux_damping * rh * delt + (c1 - ice_atm_flux_damping) * tstar_prev
             qstar = ice_atm_flux_damping * re * delq + (c1 - ice_atm_flux_damping) * qstar_prev
 
-            ! Store the function evaluation f(x_n) for the convergence check.
-            ustar_next = rd * vmag
-            tstar_next = rh * delt
-            qstar_next = re * delq
+            if (use_full_residual) then
+               ! Store the function evaluation f(x_n) for the convergence check.
+               ustar_next = rd * vmag
+               tstar_next = rh * delt
+               qstar_next = re * delq
+            endif
          else
             ! When regularization is not active, no damping is applied, i.e. x_{n+1} = f(x_n).
             ustar = rd * vmag
             tstar = rh * delt
             qstar = re * delq
+
+            if (use_full_residual) then
+               ustar_next = ustar
+               tstar_next = tstar
+               qstar_next = qstar
+            endif
+         endif
+
+         ! If regularization is enabled without the stability limiter active, catch near-zero solutions
+         ! early to prevent unnecessarily large number of iterations. We check the ratio of the scalaing
+         ! parameters to their forcing inputs (i.e. rd, rh, and re). For rh and re, we must also check
+         ! that the forcing is not excessively small (not necessary for rd since vmag is limited from below).
+         if (use_ice_atm_flux_reg_tmp .and. .not. use_stability_limiter .and. &
+             (abs(rd) < flux_coeff_tiny .or. &
+              (abs(delt) > tstar_tiny/flux_coeff_tiny .and. abs(rh) < flux_coeff_tiny) .or. &
+              (abs(delq) > qstar_tiny/flux_coeff_tiny .and. abs(re) < flux_coeff_tiny))) then
+            near_zero = .true.
+            exit
          endif
 
       enddo                     ! end iteration
+
+      ! Final near zero check.
+      if (use_ice_atm_flux_reg) then
+         if (abs(rd) < flux_coeff_tiny .or. &
+             (abs(delt) > tstar_tiny/flux_coeff_tiny .and. abs(rh) < flux_coeff_tiny) .or. &
+             (abs(delq) > qstar_tiny/flux_coeff_tiny .and. abs(re) < flux_coeff_tiny)) then
+            near_zero = .true.
+         endif
+      endif
 
       ! Return stability parameters needed for Tref/Qref calculation
       hols_out = hols
@@ -1202,8 +1373,6 @@
       ! local variables
 
       real (kind=dbl_kind) :: &
-         psi_stable_all, & ! stable stability function at hol
-         psi_unstable, &     ! unstable stability function at hol
          psi_stable_right, & ! stable branch at ice_atm_flux_eps
          psi_unstable_left   ! unstable branch at -ice_atm_flux_eps
 
@@ -1211,18 +1380,19 @@
 
       stable = p5 + sign(p5 , hol)
 
-      if(trim(qty) == 'momentum') then
-         psi_unstable = psi_momentum_unstable(hol)
-      elseif(trim(qty) == 'scalar') then
-         psi_unstable = psi_scalar_unstable(hol)
-      else
+      if(trim(qty) /= 'momentum' .and. trim(qty) /= 'scalar') then
          call icepack_warnings_add(subname//' incorrect qty: ' // qty)
          call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+         return
       endif
 
       if (use_ice_atm_flux_reg) then
          if (hol < -ice_atm_flux_eps) then
-            psi = psi_unstable
+            if (trim(qty) == 'momentum') then
+               psi = psi_momentum_unstable(hol)
+            else
+               psi = psi_scalar_unstable(hol)
+            endif
          elseif (hol < ice_atm_flux_eps) then
             ! linear interpolation across unstable and stable branches
             psi_stable_right = psi_stable(ice_atm_flux_eps)
@@ -1235,12 +1405,16 @@
             psi = (psi_stable_right-psi_unstable_left) / (c2 * ice_atm_flux_eps) * hol &
                   + (psi_stable_right+psi_unstable_left) / c2
          else
-            psi_stable_all = psi_stable(hol)
-            psi = psi_stable_all
+            psi = psi_stable(hol)
          endif
       else
-         psi_stable_all = psi_stable(hol)
-         psi = psi_stable_all*stable + (c1 - stable)*psi_unstable
+         if (stable == c1) then
+            psi = psi_stable(hol)
+         elseif (trim(qty) == 'momentum') then
+            psi = psi_momentum_unstable(hol)
+         else
+            psi = psi_scalar_unstable(hol)
+         endif
       endif ! end C0 regularization of psi
 
    end subroutine compute_stability_function
