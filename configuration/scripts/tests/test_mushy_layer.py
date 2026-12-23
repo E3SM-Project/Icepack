@@ -404,6 +404,7 @@ class Runner:
 PHASE_CLIENT = r"""
 program phase_client
  use icepack_intfc, dbl_kind => icepack_dbl_kind
+ use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
  implicit none
  integer :: i, j, u
  real(dbl_kind) :: rhoi, rhow, lf, ci, cw, delta, cap, initphi
@@ -480,6 +481,29 @@ program phase_client
    enddo
  enddo
  write(*,*) 'CELL_FRAZIL_SALINITY_OK'
+ ! A zero salinity reduction means no reduction and must never evaluate 0/0.
+ do j=1,2
+   s=merge(0.d0,4.d0,j==1)
+   call icepack_mushy_frazil_state(sss=s,zSin=new_s,zTin=new_t,zqin=new_q, &
+        dSin0_frazil_cell=0.d0)
+   call check_warnings()
+   if(new_s/=s .or. .not.ieee_is_finite(new_t) .or. .not.ieee_is_finite(new_q)) &
+        error stop 'zero frazil salinity reduction is nonfinite or changed salinity'
+ enddo
+ write(*,*) 'ZERO_FRAZIL_REDUCTION_OK'
+ call icepack_mushy_frazil_state(sss=4.d0,zSin=new_s,zTin=new_t,zqin=new_q, &
+      dSin0_frazil_cell=tiny(1.d0))
+ call check_warnings()
+ if(new_s/=4.d0-tiny(1.d0) .or. .not.ieee_is_finite(new_t) .or. &
+      .not.ieee_is_finite(new_q)) error stop 'tiny positive frazil reduction failed'
+ write(*,*) 'TINY_FRAZIL_REDUCTION_OK'
+ call icepack_mushy_frazil_state(sss=4.d0,zSin=new_s,zTin=new_t,zqin=new_q, &
+      dSin0_frazil_cell=-tiny(1.d0))
+ call icepack_warnings_flush(6)
+ if(.not.icepack_warnings_aborted()) error stop 'negative frazil salinity reduction was accepted'
+ call icepack_configure()
+ call check_warnings()
+ write(*,*) 'NEGATIVE_FRAZIL_REDUCTION_OK'
  contains
  subroutine check_warnings()
    call icepack_warnings_flush(6)
@@ -499,6 +523,7 @@ program omega_client
  use icedrv_domain_size, only: ncat, nilyr
  use icedrv_arrays_column, only: hin_max
  use icedrv_state, only: trcr_depend, trcr_base, n_trcr_strata, nt_strata
+ use, intrinsic :: ieee_arithmetic, only: ieee_quiet_nan, ieee_value
  implicit none
  integer :: mode, j, n, k, ntrcr, nt_sice
  real(dbl_kind) :: rhoi, lf, min_salin, input_salt, expected, actual
@@ -560,13 +585,23 @@ program omega_client
  call icepack_warnings_flush(6)
  if(.not.icepack_warnings_aborted()) error stop 'negative omega salinity was accepted'
  print *, 'OMEGA_NEGATIVE_OK'
+ call rejected_step('negative omega mass was accepted',0.d0,-mass_flux)
+ call rejected_step('zero omega mass with salt was accepted',1.d0,0.d0,1.d-6,0.d0)
+ call rejected_step('positive omega mass with zero heat was accepted',0.d0,mass_flux,0.d0,0.d0)
+ call rejected_step('nonfinite omega mass was accepted',0.d0, &
+      ieee_value(0.d0,ieee_quiet_nan))
+ print *, 'OMEGA_INPUT_GUARDS_OK'
  contains
- subroutine step(s,mass)
+ subroutine step(s,mass,salt_flux,heat_flux)
    real(dbl_kind), intent(in) :: s
-   real(dbl_kind), intent(in), optional :: mass
-   real(dbl_kind) :: incoming_mass
+   real(dbl_kind), intent(in), optional :: mass, salt_flux, heat_flux
+   real(dbl_kind) :: incoming_mass, incoming_salt, incoming_heat
    incoming_mass=mass_flux
    if(present(mass)) incoming_mass=mass
+   incoming_salt=incoming_mass*s/1000.d0
+   incoming_heat=incoming_mass*lf
+   if(present(salt_flux)) incoming_salt=salt_flux
+   if(present(heat_flux)) incoming_heat=heat_flux
    aicen=0.d0
    vicen=0.d0
    vsnon=0.d0
@@ -597,7 +632,23 @@ program omega_client
         frzmlt=0.d0,frazil=frazil,frain=frain,fpond=fpond,fresh=fresh,fsalt=fsalt, &
         fhocn=fhocn,faero_ocn=faero,first_ice=first_ice,flux_bio=bio, &
         ocean_bio=ocean,frazil_diag=frazil_diag,frazilm=incoming_mass, &
-        frazils=incoming_mass*s/1000.d0,frazilh=incoming_mass*lf)
+        frazils=incoming_salt,frazilh=incoming_heat)
+ end subroutine
+ subroutine rejected_step(message,s,mass,salt_flux,heat_flux)
+   character(len=*), intent(in) :: message
+   real(dbl_kind), intent(in) :: s,mass
+   real(dbl_kind), intent(in), optional :: salt_flux,heat_flux
+   call icepack_configure()
+   if(icepack_warnings_aborted()) error stop 'icepack_configure did not reset abort state'
+   call icepack_init_parameters(ktherm_in=2,cpl_frazil_in='omega-fluxes', &
+        mushy_zero_salinity_in=.true.)
+   call check_warnings()
+   call step(s,mass,salt_flux,heat_flux)
+   if(.not.icepack_warnings_aborted()) error stop message
+   if(any(vicen/=0.d0) .or. any(aicen/=0.d0) .or. &
+        abs(fsalt-0.03d0)>1.d-15 .or. abs(fresh-0.02d0)>1.d-15) &
+        error stop 'rejected omega input changed ice or ocean fluxes'
+   call icepack_warnings_flush(6)
  end subroutine
  subroutine check_warnings()
    call icepack_warnings_flush(6)
@@ -838,6 +889,12 @@ def zero_sss_frazil_checks(rows: list[dict[str, float]]) -> list[dict[str, objec
 def phase_checks(run: Path) -> tuple[list[dict[str, object]], dict[str, float]]:
     constants = csv_rows(run / "constants.csv")[0]
     errors = [check("zero-salinity flag defaults off", constants["default_flag"])]
+    log_path = run / "harness.log"
+    if log_path.exists():
+        log = log_path.read_text()
+        for marker in ("ZERO_FRAZIL_REDUCTION_OK", "TINY_FRAZIL_REDUCTION_OK",
+                       "NEGATIVE_FRAZIL_REDUCTION_OK"):
+            errors.append(check(marker, float(marker not in log)))
     states = csv_rows(run / "phase.csv")
     if len(states) != 18 or sum(row["salinity"] > 0 for row in states) != 8:
         raise ValueError(f"incomplete compiled phase-state coverage: {run}")
@@ -1153,7 +1210,8 @@ def core_case(runner: Runner, key: str) -> tuple[list[dict[str, object]], list[P
         omega = runner.harness("T2-omega", OMEGA_CLIENT)
         log = (omega / "harness.log").read_text()
         metrics += [check(marker, float(marker not in log))
-                    for marker in ("OMEGA_SALINITY_OK", "OMEGA_NEGATIVE_OK")]
+                    for marker in ("OMEGA_SALINITY_OK", "OMEGA_NEGATIVE_OK",
+                                   "OMEGA_INPUT_GUARDS_OK")]
         evidence.append(omega)
         regression = []
         for enabled in (False, True):

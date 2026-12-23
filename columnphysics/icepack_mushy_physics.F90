@@ -1,5 +1,7 @@
 module icepack_mushy_physics
 
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+
   use icepack_kinds
   use icepack_parameters, only: c0, c1, c2, c4, c1000
      use icepack_parameters, only: puny, phi_init, dSin0_frazil, Tliquidus_max
@@ -309,11 +311,26 @@ contains
 
     real(kind=dbl_kind) :: Tliquidus, dSin0_frazil_local
 
+    character(len=*),parameter :: subname='(icepack_mushy_frazil_state)'
+
     dSin0_frazil_local = dSin0_frazil
     if (present(dSin0_frazil_cell)) dSin0_frazil_local = dSin0_frazil_cell
 
-     ! Preserve the native frazil salinity law; the cap changes its thermal state.
-     if (sss > c2 * dSin0_frazil_local) then
+    if (.not. ieee_is_finite(sss) .or. .not. ieee_is_finite(dSin0_frazil_local)) then
+       call icepack_warnings_add(subname//' salinity and salinity reduction must be finite')
+       call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+       return
+    elseif (sss < c0 .or. dSin0_frazil_local < c0) then
+       call icepack_warnings_add(subname//' salinity and salinity reduction must be nonnegative')
+       call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+       return
+    endif
+
+    ! A zero reduction means that frazil retains the ocean salinity. Handle it
+    ! explicitly so fresh water does not evaluate the quadratic law as 0/0.
+    if (dSin0_frazil_local == c0) then
+       zSin = sss
+    elseif (sss > c2 * dSin0_frazil_local) then
        zSin = sss - dSin0_frazil_local
     else
        zSin = sss**2 / (c4 * dSin0_frazil_local)

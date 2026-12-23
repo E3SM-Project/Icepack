@@ -19,6 +19,8 @@
 !
       module icepack_therm_itd
 
+      use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+
       use icepack_kinds
 
       use icepack_fsd, only: floe_rad_c, floe_binwidth
@@ -1471,6 +1473,26 @@
 
       if (ktherm == 2) then  ! mushy
          if (cpl_frazil == 'omega-fluxes') then
+            if (.not. ieee_is_finite(frazilm) .or. &
+                .not. ieee_is_finite(frazils) .or. &
+                .not. ieee_is_finite(frazilh)) then
+               call icepack_warnings_add(subname//' omega-fluxes frazil inputs must be finite')
+               call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+               return
+            elseif (frazilm < c0 .or. frazilh < c0) then
+               call icepack_warnings_add(subname//' omega-fluxes frazil mass and heat must be nonnegative')
+               call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+               return
+            elseif (frazilm == c0 .and. (frazils /= c0 .or. frazilh /= c0)) then
+               call icepack_warnings_add(subname//' zero frazil mass requires zero salt and heat fluxes')
+               call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+               return
+            elseif (frazilm > c0 .and. frazilh == c0) then
+               call icepack_warnings_add(subname//' positive frazil mass requires a positive heat flux')
+               call icepack_warnings_setabort(.true.,__FILE__,__LINE__)
+               return
+            endif
+
             vi0new = frazilm * dt / rhoi
             if (vi0new > puny) then
                Si0new = c1000 * frazils / frazilm
@@ -1495,6 +1517,7 @@
             endif
          else
             call icepack_mushy_frazil_state(sss, Si0new, Ti, qi0new, dSin0_frazil_cell=dSin0_frazil)
+            if (icepack_warnings_aborted(subname)) return
          endif
          do k = 1, nilyr
             Sprofile(k) = Si0new
