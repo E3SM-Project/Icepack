@@ -491,6 +491,18 @@ program phase_client
         error stop 'zero frazil salinity reduction is nonfinite or changed salinity'
  enddo
  write(*,*) 'ZERO_FRAZIL_REDUCTION_OK'
+ call icepack_mushy_frazil_state(sss=4.d0,zSin=new_s,zTin=new_t,zqin=new_q, &
+      dSin0_frazil_cell=tiny(1.d0))
+ call check_warnings()
+ if(new_s/=4.d0-tiny(1.d0) .or. .not.ieee_is_finite(new_t) .or. &
+      .not.ieee_is_finite(new_q)) error stop 'tiny positive frazil reduction failed'
+ write(*,*) 'TINY_FRAZIL_REDUCTION_OK'
+ call icepack_mushy_frazil_state(sss=4.d0,zSin=new_s,zTin=new_t,zqin=new_q, &
+      dSin0_frazil_cell=-tiny(1.d0))
+ call icepack_warnings_flush(6)
+ if(.not.icepack_warnings_aborted()) error stop 'negative frazil salinity reduction was accepted'
+ call icepack_warnings_clear()
+ write(*,*) 'NEGATIVE_FRAZIL_REDUCTION_OK'
  contains
  subroutine check_warnings()
    call icepack_warnings_flush(6)
@@ -873,8 +885,9 @@ def phase_checks(run: Path) -> tuple[list[dict[str, object]], dict[str, float]]:
     log_path = run / "harness.log"
     if log_path.exists():
         log = log_path.read_text()
-        errors.append(check("ZERO_FRAZIL_REDUCTION_OK",
-                            float("ZERO_FRAZIL_REDUCTION_OK" not in log)))
+        for marker in ("ZERO_FRAZIL_REDUCTION_OK", "TINY_FRAZIL_REDUCTION_OK",
+                       "NEGATIVE_FRAZIL_REDUCTION_OK"):
+            errors.append(check(marker, float(marker not in log)))
     states = csv_rows(run / "phase.csv")
     if len(states) != 18 or sum(row["salinity"] > 0 for row in states) != 8:
         raise ValueError(f"incomplete compiled phase-state coverage: {run}")
