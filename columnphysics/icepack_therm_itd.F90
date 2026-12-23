@@ -1517,6 +1517,7 @@
             endif
          else
             call icepack_mushy_frazil_state(sss, Si0new, Ti, qi0new, dSin0_frazil_cell=dSin0_frazil)
+            if (icepack_warnings_aborted(subname)) return
          endif
          do k = 1, nilyr
             Sprofile(k) = Si0new

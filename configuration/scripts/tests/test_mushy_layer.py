@@ -501,7 +501,8 @@ program phase_client
       dSin0_frazil_cell=-tiny(1.d0))
  call icepack_warnings_flush(6)
  if(.not.icepack_warnings_aborted()) error stop 'negative frazil salinity reduction was accepted'
- call icepack_warnings_clear()
+ call icepack_configure()
+ call check_warnings()
  write(*,*) 'NEGATIVE_FRAZIL_REDUCTION_OK'
  contains
  subroutine check_warnings()
@@ -584,15 +585,11 @@ program omega_client
  call icepack_warnings_flush(6)
  if(.not.icepack_warnings_aborted()) error stop 'negative omega salinity was accepted'
  print *, 'OMEGA_NEGATIVE_OK'
- call icepack_warnings_clear()
- call step(0.d0,-mass_flux)
- call expect_abort('negative omega mass was accepted')
- call step(1.d0,0.d0,1.d-6,0.d0)
- call expect_abort('zero omega mass with salt was accepted')
- call step(0.d0,mass_flux,0.d0,0.d0)
- call expect_abort('positive omega mass with zero heat was accepted')
- call step(0.d0,ieee_value(0.d0,ieee_quiet_nan))
- call expect_abort('nonfinite omega mass was accepted')
+ call rejected_step('negative omega mass was accepted',0.d0,-mass_flux)
+ call rejected_step('zero omega mass with salt was accepted',1.d0,0.d0,1.d-6,0.d0)
+ call rejected_step('positive omega mass with zero heat was accepted',0.d0,mass_flux,0.d0,0.d0)
+ call rejected_step('nonfinite omega mass was accepted',0.d0, &
+      ieee_value(0.d0,ieee_quiet_nan))
  print *, 'OMEGA_INPUT_GUARDS_OK'
  contains
  subroutine step(s,mass,salt_flux,heat_flux)
@@ -637,11 +634,21 @@ program omega_client
         ocean_bio=ocean,frazil_diag=frazil_diag,frazilm=incoming_mass, &
         frazils=incoming_salt,frazilh=incoming_heat)
  end subroutine
- subroutine expect_abort(message)
+ subroutine rejected_step(message,s,mass,salt_flux,heat_flux)
    character(len=*), intent(in) :: message
-   call icepack_warnings_flush(6)
+   real(dbl_kind), intent(in) :: s,mass
+   real(dbl_kind), intent(in), optional :: salt_flux,heat_flux
+   call icepack_configure()
+   if(icepack_warnings_aborted()) error stop 'icepack_configure did not reset abort state'
+   call icepack_init_parameters(ktherm_in=2,cpl_frazil_in='omega-fluxes', &
+        mushy_zero_salinity_in=.true.)
+   call check_warnings()
+   call step(s,mass,salt_flux,heat_flux)
    if(.not.icepack_warnings_aborted()) error stop message
-   call icepack_warnings_clear()
+   if(any(vicen/=0.d0) .or. any(aicen/=0.d0) .or. &
+        abs(fsalt-0.03d0)>1.d-15 .or. abs(fresh-0.02d0)>1.d-15) &
+        error stop 'rejected omega input changed ice or ocean fluxes'
+   call icepack_warnings_flush(6)
  end subroutine
  subroutine check_warnings()
    call icepack_warnings_flush(6)
